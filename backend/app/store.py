@@ -15,6 +15,7 @@ class Store:
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 事务上下文：(连接, 当前模块, 当前模块记录, 连接级模块缓存)
         self.active = ContextVar("workbench_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
@@ -35,31 +36,44 @@ class Store:
     def edit(self, module):
         active = self.active.get()
         if active:
-            # Reentrant: use existing DB connection for nested edits
-            db, _current, _records = active
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            # Reentrant: reuse the existing connection and its module cache
+            db, _current, _records, cache = active
+            records = self._cached_read(db, module, cache)
+            token = self.active.set((db, module, records, cache))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                self._persist(db, module, cache[module])
             finally:
                 self.active.reset(token)
         else:
             with closing(self.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                records = self.read(db, module)
-                token = self.active.set((db, module, records))
+                cache: dict[str, list[dict[str, Any]]] = {}
+                records = self._cached_read(db, module, cache)
+                token = self.active.set((db, module, records, cache))
                 try:
                     yield
-                    db.execute(
-                        "UPDATE modules SET records=? WHERE name=?",
-                        (json.dumps(records, ensure_ascii=False), module),
-                    )
+                    # 提交点统一落盘本事务触碰过的全部模块（含嵌套写）
+                    for touched, touched_rows in tuple(cache.items()):
+                        self._persist(db, touched, touched_rows)
                 finally:
                     self.active.reset(token)
+
+    @staticmethod
+    def _persist(db, module: str, records: list[dict[str, Any]]) -> None:
+        db.execute(
+            "INSERT INTO modules(name, records) VALUES(?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+            (module, json.dumps(records, ensure_ascii=False)),
+        )
+
+    def _cached_read(
+        self, db, module: str, cache: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        """同一事务连接内每个模块只反序列化一次，后续读写都指向同一列表对象。"""
+        if module not in cache:
+            cache[module] = self.read(db, module)
+        return cache[module]
 
     @staticmethod
     def read(db, module):
@@ -74,13 +88,19 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, current, records, cache = active
+            if module == current:
+                return records
+            return self._cached_read(db, module, cache)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
     def cross_read(self, module: str) -> list[dict[str, Any]]:
-        """跨模块只读查询：读取任意模块的全部记录，不依赖事务上下文。"""
+        """跨模块只读查询：优先走事务内连接，否则开新连接读取。"""
+        active = self.active.get()
+        if active:
+            db, _current, _records, cache = active
+            return self._cached_read(db, module, cache)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
@@ -304,27 +324,31 @@ class Store:
         return rankings
 
     def write_to_module(self, module: str, records: list[dict]) -> None:
-        """将 records 写入某个模块，使用当前活跃事务。"""
+        """将 records 写入某个模块，使用当前活跃事务的连接级缓存。"""
         active = self.active.get()
         if active:
-            db, _, _ = active
-            db.execute(
-                "UPDATE modules SET records=? WHERE name=?",
-                (json.dumps(records, ensure_ascii=False), module),
-            )
+            db, _current, _records, cache = active
+            cache[module] = records
         else:
             with closing(self.connect()) as db, db:
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                self._persist(db, module, records)
+
+    def save_nested(self, module: str) -> None:
+        """在活跃事务中把另一模块的缓存改动立即落盘（嵌套写）。
+
+        外层事务持有写锁，内层模块的记录来自同一连接的缓存，保存后外层
+        提交时仍以同一缓存快照收尾，避免跨模块改动在提交点被旧数据覆盖。
+        """
+        active = self.active.get()
+        if active is None:
+            return
+        db, current, _records, cache = active
+        if module == current or module not in cache:
+            return
+        self._persist(db, module, cache[module])
 
     def read_current(self, module: str) -> list[dict[str, Any]]:
-        """通过活跃事务连接读取模块当前数据。"""
-        active = self.active.get()
-        if active:
-            db, _, _ = active
-            return self.read(db, module)
+        """通过活跃事务连接读取模块当前数据（带连接级缓存）。"""
         return self.cross_read(module)
 
     def overview(self):

@@ -5,6 +5,7 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class SportEventService(BaseModuleService):
@@ -12,7 +13,7 @@ class SportEventService(BaseModuleService):
     ENTITY = "赛项"
     OPERATION_TERM = "登记赛项"
     ACTION_HOLD = None
-    LIST_FIELDS = ["项目名称", "组别分类", "场地需求", "裁判人数", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["项目名称", "组别分类", "场地需求", "裁判人数", "登记编号", "负责人", "生效版本", "确认序号", "备注说明"]
     REQUIRED_FIELDS = ["项目名称", "组别分类", "场地需求"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"登记赛项": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
@@ -21,7 +22,7 @@ class SportEventService(BaseModuleService):
     def _cross_create_validate(self, values: dict[str, Any]) -> str | None:
         venue_name = (values.get("场地需求") or "").strip()
         if venue_name:
-            venues = store.cross_read("venue_plan")
+            venues = store.read_current("venue_plan")
             venue = next((v for v in venues if v.get("场地名称") == venue_name), None)
             if venue is None:
                 return f"场地需求「{venue_name}」在场地规划中不存在，请先登记场地"
@@ -42,18 +43,18 @@ class SportEventService(BaseModuleService):
         if action == "登记赛项":
             venue_name = (entry.get("场地需求") or "").strip()
             if venue_name:
-                venues = store.cross_read("venue_plan")
+                venues = store.read_current("venue_plan")
                 venue = next((v for v in venues if v.get("场地名称") == venue_name), None)
                 if venue is None:
                     return f"场地需求「{venue_name}」在场地规划中不存在"
                 if venue.get("status") != "已确认":
                     return f"场地「{venue_name}」尚未确认，无法登记赛项"
 
-            # 校验裁判数量是否足够
+            # 校验裁判数量是否足够：取数走共用的事务内读取
             referee_count_str = (entry.get("裁判人数") or "").strip()
             event_name = (entry.get("项目名称") or "").strip()
             if referee_count_str and event_name:
-                referees = store.cross_read("referee")
+                referees = store.read_current("referee")
                 qualified = [
                     r for r in referees
                     if r.get("status") == "已确认"
@@ -68,7 +69,7 @@ class SportEventService(BaseModuleService):
 
             # 校验相关器材准备状态
             if venue_name:
-                equipments = store.cross_read("equipment")
+                equipments = store.read_current("equipment")
                 related = [
                     e for e in equipments
                     if (venue_name in str(e.get("负责人员", ""))
@@ -82,11 +83,13 @@ class SportEventService(BaseModuleService):
 
     def _cross_action_post(self, entry_id: int, action: str, entry: dict[str, Any],
                            old_status: str) -> None:
-        """赛项确认后通知关联的时间线节点。"""
+        """赛项确认后推进确认依据并通知关联的时间线节点。"""
         if action == "登记赛项":
+            # 每完成一次有效确认就推进确认序号；撤回后重新确认会作废旧判定依据
+            entry["确认序号"] = verification.event_epoch(entry) + 1
             event_name = (entry.get("项目名称") or "").strip()
             if event_name:
-                timeline_nodes = list(store.rows("timeline"))
+                timeline_nodes = store.rows("timeline")
                 for node in timeline_nodes:
                     if (node.get("关联场次") or "").strip() == event_name:
                         if node.get("status") == "草稿":

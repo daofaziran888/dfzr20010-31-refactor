@@ -5,6 +5,7 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class RankingService(BaseModuleService):
@@ -22,8 +23,7 @@ class RankingService(BaseModuleService):
         if action == "确认排名":
             event_name = (entry.get("计算依据") or "").strip()
             if event_name:
-                events = store.cross_read("sport_event")
-                event = next((e for e in events if e.get("项目名称") == event_name), None)
+                event = verification.find_event(event_name)
                 if event is None:
                     return f"计算依据「{event_name}」对应的赛项不存在"
 

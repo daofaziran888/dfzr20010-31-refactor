@@ -5,6 +5,7 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class TeamRosterService(BaseModuleService):
@@ -32,14 +33,12 @@ class TeamRosterService(BaseModuleService):
                 except ValueError:
                     pass
 
-                # 检查参赛项目是否在赛项列表中
+                # 检查参赛项目是否在赛项列表中（共用赛项判定取数）
                 events_text = (entry.get("参赛项目") or "").strip()
                 if events_text:
-                    events = store.cross_read("sport_event")
-                    event_names = [e.get("项目名称") for e in events]
                     for evt in events_text.split("、"):
                         evt = evt.strip()
-                        if evt and evt not in event_names:
+                        if evt and verification.find_event(evt) is None:
                             return f"参赛项目「{evt}」不在比赛项目列表中"
         return None
 

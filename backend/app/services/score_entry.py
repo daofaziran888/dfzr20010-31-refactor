@@ -5,6 +5,7 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class ScoreEntryService(BaseModuleService):
@@ -108,8 +109,7 @@ class ScoreEntryService(BaseModuleService):
             return
 
         # 查找赛项类型决定排序方式
-        events = store.cross_read("sport_event")
-        event = next((e for e in events if e.get("项目名称") == event_name), None)
+        event = verification.find_event(event_name)
         sport_type = (event.get("组别分类") or "") if event else ""
         reverse = not any(kw in event_name for kw in ["跑", "接力", "游泳", "跳水"])
 

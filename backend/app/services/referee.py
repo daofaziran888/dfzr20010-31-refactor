@@ -1,10 +1,17 @@
-"""裁判调度领域服务：安排执裁时记录可执裁时段，供场次编排校验。"""
+"""裁判调度领域服务：安排执裁时记录可执裁时段，供场次编排校验。
+
+赛项生效条件统一交给 ``app.verification`` 判定：
+* 裁判资料登记属于「登记受理」，允许引用尚未确认但已存在的赛项；
+* 安排执裁属于「实际执行」，要求赛项当前有效确认，并把当时的赛项确认
+  依据写入执裁核验结果，供场次发布确认实际排班资格。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class RefereeService(BaseModuleService):
@@ -19,12 +26,12 @@ class RefereeService(BaseModuleService):
     NEGATIVE_ACTIONS = ["撤回记录"]
 
     def _cross_create_validate(self, values: dict[str, Any]) -> str | None:
+        # 登记受理口径：赛项已存在即可，允许引用尚未确认的已存在赛项
         event_name = (values.get("执裁项目") or "").strip()
         if event_name:
-            events = store.cross_read("sport_event")
-            event = next((e for e in events if e.get("项目名称") == event_name), None)
-            if event is None:
-                return f"执裁项目「{event_name}」不存在于比赛项目列表中"
+            ok, error = verification.check_for_registration(event_name)
+            if not ok:
+                return error
 
         # 校验资格等级
         level = (values.get("资格等级") or "").strip()
@@ -44,14 +51,12 @@ class RefereeService(BaseModuleService):
 
     def _cross_action_validate(self, entry_id: int, action: str, entry: dict[str, Any]) -> str | None:
         if action == "安排执裁":
+            # 实际执行口径：与场次发布共用同一生效判定
             event_name = (entry.get("执裁项目") or "").strip()
             if event_name:
-                events = store.cross_read("sport_event")
-                event = next((e for e in events if e.get("项目名称") == event_name), None)
-                if event is None:
-                    return f"执裁项目「{event_name}」不存在于比赛项目列表中"
-                if event.get("status") != "已确认":
-                    return f"赛项「{event_name}」尚未确认，无法安排裁判执裁"
+                _judgment, error = verification.evaluate_assignment(event_name)
+                if error:
+                    return error
 
             # 检查判决是否有可执裁时段
             time_slots = (entry.get("可执裁时段") or "").strip()
@@ -62,14 +67,18 @@ class RefereeService(BaseModuleService):
 
     def _cross_action_post(self, entry_id: int, action: str, entry: dict[str, Any],
                            old_status: str) -> None:
-        """裁判确认后通知赛项，校验裁判数量是否满足需求。"""
+        """裁判确认后写入执裁核验结果，并通知赛项裁判数量是否满足需求。"""
         if action == "安排执裁":
             event_name = (entry.get("执裁项目") or "").strip()
             if event_name:
-                events = store.cross_read("sport_event")
-                event = next((e for e in events if e.get("项目名称") == event_name), None)
+                # 与动作校验同一判定：再次取当前生效依据落痕
+                judgment = verification.judge_event(event_name)
+                if judgment.effective:
+                    verification.record_assignment(entry, judgment)
+
+                event = verification.find_event(event_name)
                 if event:
-                    referees = store.cross_read("referee")
+                    referees = store.read_current("referee")
                     qualified = [
                         r for r in referees
                         if r.get("status") == "已确认"

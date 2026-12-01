@@ -5,6 +5,7 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.verification import verification
 
 
 class AthleteService(BaseModuleService):
@@ -25,11 +26,10 @@ class AthleteService(BaseModuleService):
             if not ok:
                 return f"代表队校验失败：{msg}"
 
-        # 校验显示项目是否在赛项列表中
+        # 校验显示项目是否在赛项列表中（共用赛项判定取数）
         event_name = (values.get("报名项目") or "").strip()
         if event_name:
-            events = store.cross_read("sport_event")
-            event = next((e for e in events if e.get("项目名称") == event_name), None)
+            event = verification.find_event(event_name)
             if event is None:
                 return f"报名项目「{event_name}」不在比赛项目列表中"
 
